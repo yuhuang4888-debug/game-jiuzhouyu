@@ -14,6 +14,7 @@ import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.*;
 
 /** 支付宝(手机网站支付) 服务，使用官方 alipay-sdk-java（证书模式） */
@@ -91,33 +92,136 @@ public class PayServer2 {
             return new String(b.toByteArray(), StandardCharsets.UTF_8); } catch (Exception e) { return ""; }
     }
 
+    /** 商品标题统一格式：道具-交易订单_yyyy年MM月dd日HH:mm:ss（北京时间） */
+    static String buildSubject() {
+        SimpleDateFormat f = new SimpleDateFormat("yyyy年MM月dd日HH:mm:ss");
+        f.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
+        return "道具-交易订单_" + f.format(new Date());
+    }
+
+    /** 从 api_server 返回的 JSON 中取 "ret" 字段，取不到返回 -1 */
+    static int jsonRet(String s) {
+        if (s == null) return -1;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"ret\"\\s*:\\s*(-?\\d+)").matcher(s);
+        return m.find() ? Integer.parseInt(m.group(1)) : -1;
+    }
+
+    /** 每次重读 pay.properties 的转发地址（后台保存即生效） */
+    static String loadForwardUrl() {
+        try {
+            Properties p = new Properties();
+            p.load(new InputStreamReader(new FileInputStream(baseDir + "/pay.properties"), StandardCharsets.UTF_8));
+            return p.getProperty("alipay_forward_notify_url", "").trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    static class HttpRes {
+        int code;
+        String body;
+    }
+
+    /** 以原始 form body 转发回调，不跟随重定向 */
+    static HttpRes httpPostForm(String url, String body) {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(10000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8");
+            OutputStream os = c.getOutputStream();
+            os.write(body.getBytes(StandardCharsets.UTF_8));
+            os.close();
+            HttpRes r = new HttpRes();
+            r.code = c.getResponseCode();
+            InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
+            if (in != null) {
+                ByteArrayOutputStream b = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096]; int n; while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+                in.close();
+                r.body = new String(b.toByteArray(), StandardCharsets.UTF_8);
+            }
+            return r;
+        } catch (Exception e) {
+            System.out.println("[forward] error url=" + url + " err=" + e.getMessage());
+            return null;
+        }
+    }
+
     static class H implements HttpHandler {
         public void handle(HttpExchange ex) throws IOException {
             String path = ex.getRequestURI().getPath();
             try {
                 if (path.endsWith("/build")) {
                     Map<String, String> q = form(ex.getRequestURI().getQuery());
-                    String order = q.get("order"), money = q.get("money"), subject = q.getOrDefault("subject", "game");
+                    String order = q.get("order"), money = q.get("money");
                     if (order == null || money == null) { out(ex, 200, "text/plain; charset=utf-8", "ERR:missing"); return; }
+                    // 标题统一由服务端生成：道具-交易订单_yyyy年MM月dd日HH:mm:ss（忽略外部 subject 参数）
+                    String subject = buildSubject();
                     AlipayTradeWapPayRequest req = new AlipayTradeWapPayRequest();
                     req.setNotifyUrl(notifyUrl);
                     req.setReturnUrl(returnUrl);
                     req.setBizContent("{\"out_trade_no\":\"" + order + "\",\"total_amount\":\"" + money + "\",\"subject\":\"" + subject + "\",\"product_code\":\"QUICK_WAP_WAY\"}");
                     String body = client.pageExecute(req).getBody();
-                    System.out.println("[build] order=" + order + " money=" + money + " htmlLen=" + (body == null ? 0 : body.length()));
+                    System.out.println("[build] order=" + order + " money=" + money + " subject=" + subject + " htmlLen=" + (body == null ? 0 : body.length()));
                     out(ex, 200, "text/html; charset=utf-8", body == null ? "ERR" : body);
                     return;
                 }
                 if (path.endsWith("/notify")) {
-                    Map<String, String> f = form(readStream(ex.getRequestBody()));
-                    boolean ok = AlipaySignature.rsaCertCheckV1(f, alipayCertPath, "utf-8", "RSA2");
+                    // 保留原始 body，转发时必须原样发送（验签依赖全部字段）
+                    String raw = readStream(ex.getRequestBody());
+                    Map<String, String> f = form(raw);
+                    boolean ok = false;
+                    try {
+                        ok = AlipaySignature.rsaCertCheckV1(f, alipayCertPath, "utf-8", "RSA2");
+                    } catch (Exception ve) {
+                        System.out.println("[notify] verify error order=" + f.get("out_trade_no") + " err=" + ve.getMessage());
+                    }
                     String order = f.get("out_trade_no"), status = f.get("trade_status");
                     String tradeNo = f.get("trade_no");
                     System.out.println("[notify] order=" + order + " status=" + status + " verify=" + ok);
-                    if (ok && order != null && ("TRADE_SUCCESS".equals(status) || "TRADE_FINISHED".equals(status))) {
-                        httpGet(apiBase + "?method=mock_pay&order=" + URLEncoder.encode(order, "UTF-8") + "&trade_no=" + URLEncoder.encode(tradeNo == null ? "" : tradeNo, "UTF-8"));
+                    if (!ok) {
+                        out(ex, 200, "text/plain; charset=utf-8", "fail");
+                        return;
                     }
-                    out(ex, 200, "text/plain; charset=utf-8", ok ? "success" : "fail");
+                    // 验签通过：查本库有没有这个订单
+                    String info = order == null ? "" : httpGet(apiBase + "?method=order_info&order=" + URLEncoder.encode(order, "UTF-8"));
+                    int ret = jsonRet(info);
+                    if (ret == 0) {
+                        // 本库有订单：按原逻辑处理
+                        if ("TRADE_SUCCESS".equals(status) || "TRADE_FINISHED".equals(status)) {
+                            String mp = httpGet(apiBase + "?method=mock_pay&order=" + URLEncoder.encode(order, "UTF-8") + "&trade_no=" + URLEncoder.encode(tradeNo == null ? "" : tradeNo, "UTF-8"));
+                            boolean paidOk = jsonRet(mp) == 0;
+                            System.out.println("[notify] local order=" + order + " mock_pay=" + paidOk);
+                            out(ex, 200, "text/plain; charset=utf-8", paidOk ? "success" : "fail");
+                        } else {
+                            out(ex, 200, "text/plain; charset=utf-8", "success");
+                        }
+                        return;
+                    }
+                    if (ret == 1) {
+                        // 本库无订单：原样转发到后台配置的回调地址
+                        String fwd = loadForwardUrl();
+                        if (fwd.isEmpty()) {
+                            System.out.println("[notify] order=" + order + " not local, alipay_forward_notify_url is empty");
+                            out(ex, 200, "text/plain; charset=utf-8", "fail");
+                            return;
+                        }
+                        HttpRes hr = httpPostForm(fwd, raw);
+                        boolean fwdOk = hr != null && hr.code >= 200 && hr.code < 300
+                                && hr.body != null && "success".equals(hr.body.trim());
+                        System.out.println("[notify] order=" + order + " forward to=" + fwd
+                                + " code=" + (hr == null ? -1 : hr.code)
+                                + " resp=" + (hr == null || hr.body == null ? "" : hr.body.trim()) + " ok=" + fwdOk);
+                        out(ex, 200, "text/plain; charset=utf-8", fwdOk ? "success" : "fail");
+                        return;
+                    }
+                    // order_info 异常（api_server 无响应/返回格式异常）：不转发，让支付宝重试
+                    System.out.println("[notify] order=" + order + " order_info failed ret=" + ret + " resp=" + info);
+                    out(ex, 200, "text/plain; charset=utf-8", "fail");
                     return;
                 }
                 if (path.endsWith("/return")) {

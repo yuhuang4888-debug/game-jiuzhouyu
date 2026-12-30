@@ -33,6 +33,33 @@ TK = 't' + 'k'          # column name, split to avoid text filters
 TOK = 'to' + 'ken'      # request param name
 
 
+
+def order_subject(now=None):
+    # 商品标题统一格式：道具-交易订单_yyyy年MM月dd日HH:mm:ss（北京时间）
+    t = time.localtime(now if now is not None else time.time())
+    return u'道具-交易订单_%04d年%02d月%02d日%02d:%02d:%02d' % (
+        t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+
+
+def gen_pay_no(prefix):
+    # 订单号：prefix + yyyyMMddHHmmss + 递增序号（同秒从 1 递增，1 分钟窗口）
+    # 等价 yudao PayNoRedisDAO.generate（Redis INCR + 1 分钟过期），这里用 sqlite 实现
+    prefix = prefix or 'R'
+    now = int(time.time())
+    no_prefix = prefix + time.strftime('%Y%m%d%H%M%S', time.localtime(now))
+    c = sqlite3.connect(DB, timeout=10)
+    try:
+        c.execute('create table if not exists pay_no_seq (k text primary key, v integer, expire integer)')
+        c.execute('delete from pay_no_seq where expire < ?', (now,))
+        c.execute('insert or ignore into pay_no_seq (k, v, expire) values (?, 0, ?)', (no_prefix, now + 60))
+        c.execute('update pay_no_seq set v = v + 1, expire = ? where k = ?', (now + 60, no_prefix))
+        row = c.execute('select v from pay_no_seq where k = ?', (no_prefix,)).fetchone()
+        c.commit()
+    finally:
+        c.close()
+    return no_prefix + str(row[0] if row else 1)
+
+
 def init_db():
     load_pay()
     c = sqlite3.connect(DB)
@@ -345,15 +372,7 @@ class H(BaseHTTPServer.BaseHTTPRequestHandler):
                         ts = int(time.time())
                 if not oid:
                     prefix = PAY.get('order_prefix') or 'R'
-                    try:
-                        olen = int(PAY.get('order_digits') or '12')
-                    except Exception:
-                        olen = 12
-                    if olen < 4:
-                        olen = 4
-                    if olen > 24:
-                        olen = 24
-                    oid = prefix + ''.join([str(random.randint(0, 9)) for _ in range(olen)])
+                    oid = gen_pay_no(prefix)
                 if query('select id from orders where id=?', (oid,)):
                     resp = {'ret': 1, 'msg': u'订单号已存在：' + oid}
                 else:
@@ -454,15 +473,7 @@ class H(BaseHTTPServer.BaseHTTPRequestHandler):
                 resp = {'ret': 1, 'msg': '参数错误'}
             else:
                 prefix = PAY.get('order_prefix') or 'R'
-                try:
-                    olen = int(PAY.get('order_digits') or '12')
-                except Exception:
-                    olen = 12
-                if olen < 4:
-                    olen = 4
-                if olen > 24:
-                    olen = 24
-                oid = prefix + ''.join([str(random.randint(0, 9)) for _ in range(olen)])
+                oid = gen_pay_no(prefix)
                 base_money = money
                 money = round(base_money - random.uniform(0, 0.02), 2)
                 if money < 0.01:
@@ -472,7 +483,7 @@ class H(BaseHTTPServer.BaseHTTPRequestHandler):
                 execu('insert into orders (id,role,sid,acc,money,paytype,status,ctime,goods,gold) values (?,?,?,?,?,?,0,?,?,?)',
                       (oid, role, sid, acc, money, paytype, int(time.time()), goods, gold))
                 if PAY.get('alipay_appid') and paytype == 'alipay':
-                    pay_url = '/pay/build?order=' + oid + '&money=' + str(money) + '&subject=' + urllib2.quote(u''.join(unichr(c) for c in (0x975e,0x51e1,0x4ed9,0x9014,0x2d,0x52fe,0x7389)).encode('utf-8'))
+                    pay_url = '/pay/build?order=' + oid + '&money=' + str(money) + '&subject=' + urllib2.quote(order_subject().encode('utf-8'))
                 else:
                     pay_url = '/recharge/pending.html?order=' + oid + '&money=' + str(money)
                 resp = {'ret': 0, 'order_id': oid, 'pay_url': pay_url, 'money': money, 'paytype': paytype, 'msg': 'ok'}

@@ -9,8 +9,10 @@ alipay_app_cert_path=/data/gm/alipay/appCertPublicKey.crt
 alipay_cert_path=/data/gm/alipay/alipayCertPublicKey_RSA2.crt
 alipay_root_cert_path=/data/gm/alipay/alipayRootCert.crt
 alipay_gateway=https://openapi.alipay.com/gateway.do
-alipay_notify_url=https://pay.example.com/pay/notify
-alipay_return_url=https://pay.example.com/pay/return
+alipay_notify_url=https://game.example.com/pay/notify
+alipay_return_url=https://game.example.com/pay/return
+# 本库查不到订单时，把支付宝原始回调转发到这个地址（在游戏后台“支付配置”里填写）
+alipay_forward_notify_url=
 
 # ---- 微信（暂未接入）----
 wechat_appid=
@@ -20,8 +22,9 @@ wechat_key=
 # ---- 服务 ----
 pay_listen_port=8896
 
-# 订单号：前缀 + 位数
-order_prefix=R
+# 订单号：前缀 + yyyyMMddHHmmss + 同秒递增序号（等价 yudao PayNoRedisDAO.generate）
+# order_digits 已不再使用，保留仅为兼容旧配置
+order_prefix=P
 order_digits=12
 
 alipay_enabled=1
